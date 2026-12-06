@@ -1,96 +1,84 @@
-name: Build Cudy P2 firmware
+name: Prepare Cudy P2 v0.2.0 release
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/build-cudy-p2-firmware.yml'
-      - 'configs/cudy-p2-defconfig'
-      - 'package/base-files/files/etc/uci-defaults/99-cudy-p2-defaults'
-      - 'package/network/services/luci-app-p2modem/**'
 
 permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  actions: read
+  contents: write
 
 jobs:
-  build-cudy-p2:
+  release:
     runs-on: ubuntu-24.04
-
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_RUN: '47627256645'
+      SOURCE_COMMIT: 9df2bb8e126db5e46c0edf94975dc24d044b2b63
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - name: Confirm the source build
+        run: |
+          gh run view "$SOURCE_RUN" --json conclusion,headSha --jq '.conclusion + " " + .headSha' |
+            grep -Fx "success $SOURCE_COMMIT"
 
-      - name: Checkout the verified OpenWrt snapshot source
-        uses: actions/checkout@v5
+      - name: Download the firmware built in run 44
+        uses: actions/download-artifact@v5
         with:
-          repository: openwrt/openwrt
-          ref: ea42d87528432eabb9bb6aa28634a8de3a748a97
-          path: snapshot
-
-      - name: Prepare build host
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
-            build-essential bzip2 ccache cmake cpio curl device-tree-compiler \
-            fastjar flex gawk gettext gcc-multilib g++-multilib git gperf \
-            haveged help2man intltool libc6-dev-i386 libelf-dev libglib2.0-dev \
-            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev \
-            libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool \
-            lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf \
-            python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs \
-            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
-
-      - name: Add Cudy P2 package and settings
-        run: |
-          cp -a package/network/services/luci-app-p2modem snapshot/package/network/services/
-          cp package/base-files/files/etc/uci-defaults/99-cudy-p2-defaults snapshot/package/base-files/files/etc/uci-defaults/
-          cp configs/cudy-p2-defconfig snapshot/.config
-          printf '%s\n' 'src-git sprdpcie https://github.com/zekica/openwrt-sprd-pcie^baf67713fa782a3adff2afe7b75493114b8760cc' >> snapshot/feeds.conf.default
-
-      - name: Prepare firmware configuration
-        working-directory: snapshot
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install luci luci-ssl luci-lib-base luci-mod-network kmod-sprd-pcie
-          make defconfig
-          for setting in CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_p2-v1 CONFIG_PACKAGE_kmod-sprd-pcie CONFIG_PACKAGE_luci-ssl CONFIG_PACKAGE_luci-app-p2modem; do
-            grep -Fx "$setting=y" .config
-          done
-
-      - name: Build firmware
-        working-directory: snapshot
-        run: |
-          set -o pipefail
-          make download -j"$(nproc)"
-          make -j"$(nproc)" V=s 2>&1 | tee build.log
-
-      - name: Collect artifacts
-        run: |
-          mkdir -p artifacts/firmware
-          cp -a snapshot/bin/targets/mediatek/filogic/. artifacts/firmware/
-          cp snapshot/.config artifacts/firmware/cudy-p2-used.config
-
-      - name: Upload firmware artifacts
-        uses: actions/upload-artifact@v5
-        with:
+          github-token: ${{ github.token }}
+          run-id: 47627256645
           name: cudy-p2-firmware
-          path: artifacts/firmware
-          if-no-files-found: error
+          path: firmware
 
-      - name: Upload build logs
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: cudy-p2-build-logs
-          path: |
-            snapshot/logs
-            snapshot/build.log
-          if-no-files-found: ignore
+      - name: Verify Cudy P2 images and prepare release assets
+        run: |
+          mkdir release-assets
+          python3 <<'PY'
+          import hashlib
+          import json
+          import shutil
+          from pathlib import Path
+
+          firmware = Path('firmware')
+          release = Path('release-assets')
+          profiles = json.loads((firmware / 'profiles.json').read_text())
+          images = profiles['profiles']['cudy_p2-v1']['images']
+          assert sum(image['type'] == 'sysupgrade' for image in images) == 1
+          settings = (firmware / 'cudy-p2-used.config').read_text().splitlines()
+          for setting in ('TARGET_mediatek_filogic_DEVICE_cudy_p2-v1',
+                          'PACKAGE_kmod-sprd-pcie', 'PACKAGE_luci-ssl', 'PACKAGE_luci-app-p2modem'):
+              assert f'CONFIG_{setting}=y' in settings, setting
+          for image in images:
+              name = image['name']
+              assert Path(name).name == name and 'cudy_p2-v1' in name, name
+              file = firmware / name
+              with file.open('rb') as stream:
+                  assert hashlib.file_digest(stream, 'sha256').hexdigest() == image['sha256'], name
+              shutil.copyfile(file, release / name)
+          manifests = list(firmware.glob('*cudy_p2-v1*.manifest'))
+          assert len(manifests) == 1, manifests
+          installed = {line.split()[0] for line in manifests[0].read_text().splitlines() if line.strip()}
+          assert {'kmod-sprd-pcie', 'luci-app-p2modem', 'luci-ssl'} <= installed
+          for file in [manifests[0], firmware / 'cudy-p2-used.config', firmware / 'profiles.json']:
+              shutil.copyfile(file, release / file.name)
+          PY
+          (cd release-assets && sha256sum -- * > SHA256SUMS && sha256sum --check SHA256SUMS)
+
+      - name: Create the release draft
+        run: |
+          cat > /tmp/cudy-release-notes.md <<'NOTES'
+          ## Cudy P2 v1 (R91)
+
+          Firmware de prueba basado en el snapshot oficial OpenWrt `r38796-ea42d87528` con SPRD PCIe y LuCI.
+
+          - Gestión de PIN y desbloqueo por PUK desde Red → P2 Modem.
+          - Telemetría móvil con actualización automática.
+          - Aplicación conjunta de los ajustes de WAN y radio.
+
+          Procede de la [compilación #44](https://github.com/alexflcl/openwrt-cudy-p2/actions/runs/47627256645). Se verificaron el perfil, los paquetes y el SHA-256 de las imágenes. El funcionamiento de esta imagen en hardware está pendiente de validación.
+
+          Para actualizar un Cudy P2 v1 que ya usa OpenWrt, utiliza el archivo `squashfs-sysupgrade.bin` de esta release y comprueba su SHA-256 con `SHA256SUMS`.
+          NOTES
+          gh release create v0.2.0-p2modem release-assets/* \
+            --target "$SOURCE_COMMIT" \
+            --title "Cudy P2 v1 PCIe 5G firmware v0.2.0" \
+            --notes-file /tmp/cudy-release-notes.md --draft --prerelease
