@@ -5,6 +5,19 @@
 "require fs";
 "require ui";
 "require uci";
+"require poll";
+"require rpc";
+const readTelemetry = rpc.declare({ object: 'p2modem', method: 'telemetry', expect: { '': {} } });
+const changeSim = rpc.declare({ object: 'p2modem', method: 'sim', params: ['action', 'pin', 'new_pin'], expect: { '': {} } });
+const simActions = {
+	unlock: _('Introducir PIN'),
+	unblock: _('Desbloquear con PUK'),
+	change: _('Cambiar PIN'),
+	enable: _('Activar solicitud de PIN'),
+	disable: _('Desactivar solicitud de PIN')
+};
+
+
 
 function statusValue(status, key, fallback) {
 	var match = status.match(new RegExp('^' + key + '=(.*)$', 'm'));
@@ -41,6 +54,122 @@ return view.extend({
 		]);
 	},
 
+	showSimDialog: function(action) {
+		const usesPuk = action === 'unblock';
+		const needsNewPin = usesPuk || action === 'change';
+		const input = (max) => E('input', {
+			type: 'password', inputmode: 'numeric', maxlength: max, autocomplete: 'off'
+		});
+		const pin = input(8);
+		const newPin = input(8);
+		const confirmPin = input(8);
+		const feedback = E('p', { role: 'status' });
+		const button = E('button', { 'class': 'btn cbi-button-positive', click: async () => {
+			const valid = /^[0-9]{4,8}$/;
+			if (!(usesPuk ? /^[0-9]{8}$/ : valid).test(pin.value) ||
+			    (needsNewPin && (!valid.test(newPin.value) || newPin.value !== confirmPin.value))) {
+				feedback.textContent = _('Comprueba el formato y la confirmación del PIN.');
+				return;
+			}
+			button.disabled = true;
+			cancel.disabled = true;
+			try {
+				const request = changeSim(action, pin.value, needsNewPin ? newPin.value : '');
+				pin.value = newPin.value = confirmPin.value = '';
+				const response = await request;
+				if (response.result === 'ok') {
+					ui.hideModal();
+					ui.addNotification(null, E('p', _('Operación de SIM completada.')));
+				} else {
+					if (response.result === 'busy')
+						button.disabled = false;
+					feedback.textContent = {
+						busy: _('El puerto está ocupado y no se envió el código. Puedes volver a introducirlo.'),
+						state: _('El estado de la SIM cambió. Cierra el diálogo y revisa el estado.'),
+						invalid: _('Formato de PIN o PUK inválido.')
+					}[response.result] || _('El módem no confirmó la operación. Revisa el estado antes de intentar otra vez.');
+				}
+			} catch (error) {
+				feedback.textContent = _('Se perdió la respuesta. Revisa el estado de la SIM antes de intentar otra vez.');
+			} finally {
+				cancel.disabled = false;
+			}
+		} }, _('Confirmar'));
+		const cancel = E('button', { 'class': 'btn', click: ui.hideModal }, _('Cerrar'));
+		const fields = [E('p', {}, E('label', {}, [usesPuk ? _('PUK') : _('PIN actual'), ' ', pin]))];
+		if (needsNewPin) {
+			fields.push(E('p', {}, E('label', {}, [_('Nuevo PIN'), ' ', newPin])));
+			fields.push(E('p', {}, E('label', {}, [_('Confirmar nuevo PIN'), ' ', confirmPin])));
+		}
+		if (action === 'unlock')
+			fields.push(E('p', {}, _('Si desconoces el PIN, consulta al operador. La opción de PUK aparece cuando la SIM solicita el PUK.')));
+		fields.push(E('p', {}, _('Un código incorrecto consume un intento de la SIM.')));
+		fields.push(feedback, E('div', { 'class': 'right' }, [cancel, ' ', button]));
+		ui.showModal(simActions[action], fields);
+	},
+	renderTelemetry: function() {
+		const fields = [
+			['sim', _('Estado de la SIM')],
+			['pin_lock', _('Solicitud de PIN')],
+			['retries', _('Intentos restantes (si el módem los informa)')],
+		['network', _('Tecnología y red')],
+		['connection', _('Conexión móvil')]
+		];
+		const values = {};
+		const rows = fields.map(([key, label]) => {
+			values[key] = E('div', { 'class': 'td', style: 'white-space: pre-wrap; overflow-wrap: anywhere' }, '—');
+			return E('div', { 'class': 'tr' }, [E('div', { 'class': 'td' }, label), values[key]]);
+		});
+		const actions = E('div', { 'class': 'cbi-page-actions' });
+		const updated = E('p', { role: 'status' }, _('Consultando el módem…'));
+		let lastUpdate = '';
+		const refresh = async () => {
+			if (!updated.isConnected || updated.closest('#p2modem-stats')?.style.display === 'none' ||
+			    document.body.classList.contains('modal-overlay-active'))
+				return;
+			try {
+				const data = await readTelemetry();
+				if (data.busy) {
+					updated.textContent = lastUpdate + ' · ' + _('Módem ocupado');
+					return;
+				}
+				if (!data.sim)
+					throw new Error();
+				const states = { READY: _('Lista'), 'SIM PIN': _('Requiere PIN'), 'SIM PUK': _('Requiere PUK'), unavailable: _('Sin respuesta'), absent: _('Sin SIM') };
+				const retries = Array.from((data.retries || '').matchAll(/"(SIM PIN|SIM PUK)"\s*,\s*(\d+)/g),
+					(match) => match[1] + ': ' + match[2]).join(' · ');
+				const format = {
+					retries,
+					sim: states[data.sim] || data.sim,
+					pin_lock: { '0': _('Desactivada'), '1': _('Activada') }[data.pin_lock],
+					connection: { true: _('Conectada'), false: _('Desconectada') }[data.connection]
+				};
+				fields.forEach(([key]) => {
+					values[key].textContent = (key in format ? format[key] : data[key]) || '—';
+				});
+				const available = {
+					'SIM PIN': ['unlock'], 'SIM PUK': ['unblock'],
+					READY: ['change'].concat(data.pin_lock === '1' ? ['disable'] : data.pin_lock === '0' ? ['enable'] : [])
+				}[data.sim] || [];
+				const key = available.join(',');
+				if (actions.dataset.available !== key) {
+					actions.dataset.available = key;
+					actions.replaceChildren(...available.map(action => E('button', {
+						'class': 'btn cbi-button', click: () => this.showSimDialog(action)
+					}, simActions[action])));
+				}
+				lastUpdate = _('Última lectura a las %s').format(new Date().toLocaleTimeString());
+				updated.textContent = lastUpdate;
+			} catch (error) {
+				updated.textContent = (lastUpdate ? lastUpdate + ' · ' : '') + _('Lectura no disponible');
+			}
+		};
+		poll.add(refresh, 20);
+		return E('section', { 'class': 'cbi-section' }, [
+			E('h3', {}, _('Conexión móvil y SIM')), updated,
+			E('div', { 'class': 'table' }, rows), actions
+		]);
+	},
 	queueApplyMode: function(mode) {
 		return mode ? fs.exec_direct('/usr/bin/p2modemctl', [ 'apply-mode', mode ], 'text') : Promise.resolve();
 	},
@@ -241,7 +370,7 @@ return view.extend({
 		var currentRat = uci.get('p2modem', 'main', 'rat_pref') || 'auto';
 		var wwanUp = /"up":\s*true/.test(status) ? _('Conectada') : _('Desconectada');
 		var m = new form.Map('p2modem', _('P2 Modem'),
-			_('Gestion del modem interno por PCIe. La telemetria AT avanzada se consulta solo desde Raw status.'));
+			_('Gestión del módem interno por PCIe.'));
 		var s = m.section(form.NamedSection, 'main', 'main', _('Configuracion'));
 		var o;
 
@@ -271,6 +400,7 @@ return view.extend({
 		return m.render().then(L.bind(function(configForm) {
 			var stats = E('div', { 'id': 'p2modem-stats' }, [
 				E('h2', {}, [ _('Resumen') ]),
+				this.renderTelemetry(),
 				E('dl', { 'class': 'cbi-value-field' }, [
 					E('dt', {}, [ _('Router') ]), E('dd', {}, [ 'Cudy P2 v1' ]),
 					E('dt', {}, [ _('PCIe datos') ]), E('dd', {}, [ statusValue(status, 'pcie_data') ]),

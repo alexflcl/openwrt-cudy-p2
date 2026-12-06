@@ -2,12 +2,14 @@
   "luci-app-p2modem": {
     "description": "ACL for P2 Modem LuCI view",
     "read": {
+      "ubus": { "p2modem": [ "telemetry" ] },
       "uci": [ "p2modem", "network", "system" ],
       "file": {
         "/usr/bin/p2modemctl status": [ "exec" ]
       }
     },
     "write": {
+      "ubus": { "p2modem": [ "sim" ] },
       "uci": [ "p2modem", "network", "system" ],
       "file": {
         "/usr/bin/p2modemctl *": [ "exec" ]

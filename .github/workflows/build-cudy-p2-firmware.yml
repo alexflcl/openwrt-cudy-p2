@@ -50,8 +50,15 @@ jobs:
 
       - name: Add and install PCIe driver feed
         run: |
-          grep -q '^src-git sprdpcie ' feeds.conf.default || \
-            echo 'src-git sprdpcie https://github.com/zekica/openwrt-sprd-pcie' >> feeds.conf.default
+          # Use the feed revisions available when the v0.1.0 build started.
+          cat > feeds.conf <<'FEEDS'
+          src-git packages https://github.com/openwrt/packages.git^b9f1de40dc1f716b94e40383458e192c040619bc
+          src-git luci https://github.com/openwrt/luci.git^092aee785628f93f59895fbec97bb0b9c761aa21
+          src-git routing https://github.com/openwrt/routing.git^c7872431105f69894201dc522b7560e47d1e8ba9
+          src-git telephony https://github.com/openwrt/telephony.git^5d68d53c160a325ea9d03fce393e051573bcc736
+          src-git video https://github.com/openwrt/video.git^a951381b6c58b9b1eb087f09c9a20cff4ffe8063
+          src-git sprdpcie https://github.com/zekica/openwrt-sprd-pcie^baf67713fa782a3adff2afe7b75493114b8760cc
+          FEEDS
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
@@ -73,6 +80,7 @@ jobs:
 
       - name: Build firmware
         run: |
+          set -o pipefail
           make download -j"$(nproc)"
           make -j"$(nproc)" V=s 2>&1 | tee build.log
 
@@ -84,13 +92,14 @@ jobs:
           test -n "$sysupgrade"
           test -n "$initramfs"
           grep -q 'kmod-sprd-pcie' "$target_dir"/*cudy_p2-v1.manifest
-          grep -q 'luci-app-p2modem' "$target_dir"/*cudy_p2-v1.manifest
+          grep -q '^luci-app-p2modem - 6$' "$target_dir"/*cudy_p2-v1.manifest
 
           # APK v3 stores the package payload separately from its metadata.
           # The manifest proves inclusion in the image; these rules prove
           # the installed service files are packaged with executable mode.
           p2modem_pkg="$(find bin/packages -type f \( -name 'luci-app-p2modem*.apk' -o -name 'luci-app-p2modem*.ipk' \) -print -quit)"
           test -s "$p2modem_pkg"
+          grep -Fq '$(INSTALL_BIN) ./root/usr/libexec/rpcd/p2modem $(1)/usr/libexec/rpcd/p2modem' package/network/services/luci-app-p2modem/Makefile
           grep -Fq '$(INSTALL_BIN) ./root/usr/bin/p2modemctl $(1)/usr/bin/p2modemctl' package/network/services/luci-app-p2modem/Makefile
           grep -Fq '$(INSTALL_BIN) ./root/etc/init.d/p2modem $(1)/etc/init.d/p2modem' package/network/services/luci-app-p2modem/Makefile
           grep -Fq '$(INSTALL_BIN) ./root/etc/uci-defaults/99-p2modem-enable $(1)/etc/uci-defaults/99-p2modem-enable' package/network/services/luci-app-p2modem/Makefile
@@ -107,3 +116,13 @@ jobs:
           name: cudy-p2-firmware
           path: artifacts/firmware
           if-no-files-found: error
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: cudy-p2-build-logs
+          path: |
+            build.log
+            logs
+          if-no-files-found: ignore

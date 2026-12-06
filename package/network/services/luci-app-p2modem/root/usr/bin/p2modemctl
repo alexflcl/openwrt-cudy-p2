@@ -29,7 +29,14 @@ with_lock() {
 	local n=0
 	while ! mkdir "$LOCKDIR" 2>/dev/null; do
 		n=$((n + 1))
-		[ "$n" -lt 30 ] || { log "Otra operacion del modem sigue en curso"; return 1; }
+		if [ "$n" -ge "${LOCK_ATTEMPTS:-30}" ]; then
+			if [ -n "${LOCK_BUSY_JSON:-}" ]; then
+				printf '%s\n' "$LOCK_BUSY_JSON"
+				return 0
+			fi
+			log "Otra operacion del modem sigue en curso"
+			return 1
+		fi
 		sleep 1
 	done
 	trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT INT TERM
@@ -42,8 +49,8 @@ with_lock() {
 
 at_capture() {
 	local command="$1" wait_s="${2:-2}" tmp reader
-	tmp="/tmp/p2modem-at.$$"
-	rm -f "$tmp"
+	[ -c "$AT_PORT" ] || return 1
+	tmp="$(mktemp /tmp/p2modem-at.XXXXXX)" || return 1
 	stty -F "$AT_PORT" raw speed 115200 -echo -echoe -echok -echoctl -echoke 2>/dev/null || true
 	cat "$AT_PORT" > "$tmp" &
 	reader=$!
@@ -294,7 +301,81 @@ details_impl() {
 	fi
 }
 
+valid_digits() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -ge "$2" ] && [ "${#1}" -le "$3" ]
+}
+
+at_value() {
+    at_capture "$1" | tr -d '\r' | sed -n "s/^$2 *//p"
+}
+
+rpc_result() {
+    json_init
+    json_add_string result "$1"
+    json_dump
+}
+
+sim_impl() {
+    . /usr/share/libubox/jshn.sh
+    local action request pin new_pin state command
+    request="$(cat)"
+    action="$(printf '%s' "$request" | jsonfilter -e '@.action' || true)"
+    pin="$(printf '%s' "$request" | jsonfilter -e '@.pin' || true)"
+    new_pin="$(printf '%s' "$request" | jsonfilter -e '@.new_pin' || true)"
+    unset request
+
+    load_cfg
+    state="$(at_value 'AT+CPIN?' '+CPIN:')"
+    case "$action:$state" in
+        'unlock:SIM PIN')
+            valid_digits "$pin" 4 8 || { rpc_result invalid; return; }
+            command="AT+CPIN=\"$pin\"" ;;
+        'unblock:SIM PUK')
+            valid_digits "$pin" 8 8 && valid_digits "$new_pin" 4 8 ||
+                { rpc_result invalid; return; }
+            command="AT+CPIN=\"$pin\",\"$new_pin\"" ;;
+        'change:READY')
+            valid_digits "$pin" 4 8 && valid_digits "$new_pin" 4 8 ||
+                { rpc_result invalid; return; }
+            command="AT+CPWD=\"SC\",\"$pin\",\"$new_pin\"" ;;
+        'enable:READY'|'disable:READY')
+            valid_digits "$pin" 4 8 || { rpc_result invalid; return; }
+            local mode=0
+            [ "$action" != enable ] || mode=1
+            command="AT+CLCK=\"SC\",$mode,\"$pin\"" ;;
+        *) rpc_result state; return ;;
+    esac
+
+    # A timeout can occur after the modem has consumed an attempt.
+    if at_capture "$command" 5 | tr -d '\r' | grep -qx OK; then
+        rpc_result ok
+    else
+        rpc_result unconfirmed
+    fi
+}
+
+telemetry_impl() {
+	. /usr/share/libubox/jshn.sh
+	local state network response
+	load_cfg
+	state="$(at_value 'AT+CPIN?' '+CPIN:')"
+	json_init
+	json_add_string sim "${state:-unavailable}"
+	json_add_string connection "$(ifstatus "$WWAN_IFACE" 2>/dev/null | jsonfilter -e '@.up' || true)"
+	if [ "$state" = READY ]; then
+		json_add_string pin_lock "$(at_value 'AT+CLCK="SC",2' '+CLCK:')"
+		network="$(at_value 'AT+QNWINFO' '+QNWINFO:')"
+		json_add_string network "$network"
+	elif [ "$state" = 'SIM PIN' ] || [ "$state" = 'SIM PUK' ]; then
+		json_add_string retries "$(at_value 'AT+CPINR' '+CPINR:')"
+	fi
+	json_dump
+}
+
 case "${1:-status}" in
+	telemetry) LOCK_ATTEMPTS=1 LOCK_BUSY_JSON='{"busy":true}' with_lock telemetry_impl ;;
+	sim) LOCK_ATTEMPTS=8 LOCK_BUSY_JSON='{"result":"busy"}' with_lock sim_impl ;;
 	start|connect) with_lock connect_impl ;;
 	bootstrap) with_lock bootstrap_impl ;;
 	disconnect) with_lock disconnect_impl ;;
