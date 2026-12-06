@@ -34,7 +34,7 @@ with_lock() {
 				printf '%s\n' "$LOCK_BUSY_JSON"
 				return 0
 			fi
-			log "Otra operacion del modem sigue en curso"
+			[ "${LOCK_QUIET:-0}" = 1 ] || log "Otra operacion del modem sigue en curso"
 			return 1
 		fi
 		sleep 1
@@ -318,7 +318,7 @@ rpc_result() {
 
 sim_impl() {
     . /usr/share/libubox/jshn.sh
-    local action request pin new_pin state command
+    local action request pin new_pin state command response
     request="$(cat)"
     action="$(printf '%s' "$request" | jsonfilter -e '@.action' || true)"
     pin="$(printf '%s' "$request" | jsonfilter -e '@.pin' || true)"
@@ -328,6 +328,9 @@ sim_impl() {
     load_cfg
     state="$(at_value 'AT+CPIN?' '+CPIN:')"
     case "$action:$state" in
+        'unlock:READY'|'unblock:READY')
+            rpc_result already-ready
+            return ;;
         'unlock:SIM PIN')
             valid_digits "$pin" 4 8 || { rpc_result invalid; return; }
             command="AT+CPIN=\"$pin\"" ;;
@@ -347,12 +350,27 @@ sim_impl() {
         *) rpc_result state; return ;;
     esac
 
-    # A timeout can occur after the modem has consumed an attempt.
-    if at_capture "$command" 5 | tr -d '\r' | grep -qx OK; then
-        rpc_result ok
-    else
-        rpc_result unconfirmed
-    fi
+    # Send the code once. An AT acknowledgement alone does not confirm
+    # that the SIM has finished unlocking.
+    response="$(at_capture "$command" 5 | tr -d '\r' | grep -E '^(OK|ERROR|[+]CME ERROR:.*)$')"
+    case "$response" in
+        ERROR|'+CME ERROR:'*) rpc_result rejected; return ;;
+        OK) ;;
+        *) rpc_result unconfirmed; return ;;
+    esac
+
+    case "$action" in
+        unlock|unblock)
+            state="$(at_value 'AT+CPIN?' '+CPIN:')"
+            if [ "$state" != READY ]; then
+                state="$(at_value 'AT+CPIN?' '+CPIN:')"
+            fi
+            if [ "$state" != READY ]; then
+                rpc_result pending
+                return
+            fi ;;
+    esac
+    rpc_result ok
 }
 
 telemetry_impl() {
@@ -383,9 +401,9 @@ case "${1:-status}" in
 	status) with_lock status_impl ;;
 	details) with_lock details_impl ;;
 	sms-list) with_lock sms_list_impl ;;
-	sms-count) with_lock sms_count_impl ;;
+	sms-count) LOCK_ATTEMPTS=1 LOCK_QUIET=1 with_lock sms_count_impl ;;
 	sms-cache) sms_cache_impl ;;
 	sms-delete) with_lock sms_delete_impl "${2:-}" ;;
-	sim-number) with_lock sim_number_impl ;;
+	sim-number) LOCK_ATTEMPTS=1 LOCK_QUIET=1 with_lock sim_number_impl ;;
 	*) echo "Uso: $0 {start|connect|bootstrap|disconnect|apply-mode <sim-primary|wan-primary|wan-as-lan|4g|5g|auto>|status|details|sms-list|sms-count|sms-cache|sms-delete <index>|sim-number}"; exit 1 ;;
 esac

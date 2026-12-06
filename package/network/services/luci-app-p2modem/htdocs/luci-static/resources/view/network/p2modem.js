@@ -77,15 +77,20 @@ return view.extend({
 				const request = changeSim(action, pin.value, needsNewPin ? newPin.value : '');
 				pin.value = newPin.value = confirmPin.value = '';
 				const response = await request;
-				if (response.result === 'ok') {
+				if (['ok', 'already-ready'].includes(response.result)) {
 					ui.hideModal();
-					ui.addNotification(null, E('p', _('Operación de SIM completada.')));
+					this.refreshSimTelemetry?.();
+					ui.addNotification(null, E('p', usesPuk || action === 'unlock'
+						? _('La SIM ya está desbloqueada. Puedes conectarla desde Configuración.')
+						: _('Operación de SIM completada.')));
 				} else {
 					if (response.result === 'busy')
 						button.disabled = false;
 					feedback.textContent = {
 						busy: _('El puerto está ocupado y no se envió el código. Puedes volver a introducirlo.'),
 						state: _('El estado de la SIM cambió. Cierra el diálogo y revisa el estado.'),
+						pending: _('El módem aceptó el comando y todavía no confirma el desbloqueo. Cierra el diálogo para actualizar el estado.'),
+						rejected: _('El módem rechazó el código. Confirma los datos con tu operador antes de volver a intentarlo.'),
 						invalid: _('Formato de PIN o PUK inválido.')
 					}[response.result] || _('El módem no confirmó la operación. Revisa el estado antes de intentar otra vez.');
 				}
@@ -95,12 +100,17 @@ return view.extend({
 				cancel.disabled = false;
 			}
 		} }, _('Confirmar'));
-		const cancel = E('button', { 'class': 'btn', click: ui.hideModal }, _('Cerrar'));
+		const cancel = E('button', { 'class': 'btn', click: () => {
+			ui.hideModal();
+			this.refreshSimTelemetry?.();
+		} }, _('Cerrar'));
 		const fields = [E('p', {}, E('label', {}, [usesPuk ? _('PUK') : _('PIN actual'), ' ', pin]))];
 		if (needsNewPin) {
 			fields.push(E('p', {}, E('label', {}, [_('Nuevo PIN'), ' ', newPin])));
 			fields.push(E('p', {}, E('label', {}, [_('Confirmar nuevo PIN'), ' ', confirmPin])));
 		}
+		if (usesPuk)
+			fields.push(E('p', {}, _('Elige un PIN nuevo de 4 a 8 cifras y repítelo. Podrás desactivar la solicitud de PIN desde esta pantalla cuando la SIM esté lista.')));
 		if (action === 'unlock')
 			fields.push(E('p', {}, _('Si desconoces el PIN, consulta al operador. La opción de PUK aparece cuando la SIM solicita el PUK.')));
 		fields.push(E('p', {}, _('Un código incorrecto consume un intento de la SIM.')));
@@ -112,8 +122,8 @@ return view.extend({
 			['sim', _('Estado de la SIM')],
 			['pin_lock', _('Solicitud de PIN')],
 			['retries', _('Intentos restantes (si el módem los informa)')],
-		['network', _('Tecnología y red')],
-		['connection', _('Conexión móvil')]
+			['network', _('Tecnología y red')],
+			['connection', _('Conexión móvil')]
 		];
 		const values = {};
 		const rows = fields.map(([key, label]) => {
@@ -164,6 +174,7 @@ return view.extend({
 				updated.textContent = (lastUpdate ? lastUpdate + ' · ' : '') + _('Lectura no disponible');
 			}
 		};
+		this.refreshSimTelemetry = refresh;
 		poll.add(refresh, 20);
 		return E('section', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Conexión móvil y SIM')), updated,
