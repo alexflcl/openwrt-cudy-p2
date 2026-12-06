@@ -1,7 +1,11 @@
 #!/bin/sh
 
 case "$1:$2" in
-    list:) printf '%s\n' '{"telemetry":{},"sim":{"action":"","pin":"","new_pin":""}}' ;;
-    call:telemetry|call:sim) exec /usr/bin/p2modemctl "$2" ;;
+    list:) printf '%s\n' '{"telemetry":{"details_for":""},"sim":{"action":"","pin":"","new_pin":""}}' ;;
+    call:telemetry)
+        state="$(jsonfilter -e '@.details_for' || true)"
+        case "$state" in READY|'SIM PIN'|'SIM PUK') ;; *) state='' ;; esac
+        exec /usr/bin/p2modemctl telemetry "$state" ;;
+    call:sim) exec /usr/bin/p2modemctl sim ;;
     *) exit 1 ;;
 esac

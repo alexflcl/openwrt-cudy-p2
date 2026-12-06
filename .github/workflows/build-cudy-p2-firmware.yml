@@ -92,7 +92,7 @@ jobs:
           test -n "$sysupgrade"
           test -n "$initramfs"
           grep -q 'kmod-sprd-pcie' "$target_dir"/*cudy_p2-v1.manifest
-          grep -q '^luci-app-p2modem - 7$' "$target_dir"/*cudy_p2-v1.manifest
+          grep -q '^luci-app-p2modem - 8$' "$target_dir"/*cudy_p2-v1.manifest
 
           # APK v3 stores the package payload separately from its metadata.
           # The manifest proves inclusion in the image; these rules prove

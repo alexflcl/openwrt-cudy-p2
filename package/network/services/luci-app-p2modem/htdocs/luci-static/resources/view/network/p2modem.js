@@ -7,7 +7,7 @@
 "require uci";
 "require poll";
 "require rpc";
-const readTelemetry = rpc.declare({ object: 'p2modem', method: 'telemetry', expect: { '': {} } });
+const readTelemetry = rpc.declare({ object: 'p2modem', method: 'telemetry', params: ['details_for'], expect: { '': {} } });
 const changeSim = rpc.declare({ object: 'p2modem', method: 'sim', params: ['action', 'pin', 'new_pin'], expect: { '': {} } });
 const simActions = {
 	unlock: _('Introducir PIN'),
@@ -81,7 +81,7 @@ return view.extend({
 					ui.hideModal();
 					this.refreshSimTelemetry?.();
 					ui.addNotification(null, E('p', usesPuk || action === 'unlock'
-						? _('La SIM ya está desbloqueada. Puedes conectarla desde Configuración.')
+						? _('La SIM ya está desbloqueada. Pulsa Conectar SIM en el resumen.')
 						: _('Operación de SIM completada.')));
 				} else {
 					if (response.result === 'busy')
@@ -117,12 +117,51 @@ return view.extend({
 		fields.push(feedback, E('div', { 'class': 'right' }, [cancel, ' ', button]));
 		ui.showModal(simActions[action], fields);
 	},
+	showConnectDialog: function(savedApn) {
+		const apn = E('input', {
+			type: 'text', value: savedApn || '', maxlength: 100,
+			placeholder: _('Automático'), autocapitalize: 'none', spellcheck: 'false'
+		});
+		const feedback = E('p', { role: 'status' });
+		const connect = E('button', { 'class': 'btn cbi-button-positive', click: async () => {
+			const value = apn.value.trim();
+			if (value && !/^[a-zA-Z0-9._-]{1,100}$/.test(value)) {
+				feedback.textContent = _('Introduce un APN válido.');
+				return;
+			}
+			connect.disabled = cancel.disabled = true;
+			feedback.textContent = _('Iniciando la conexión móvil…');
+			try {
+				const result = await fs.exec('/usr/bin/p2modemctl', value ? ['connect-ui', value] : ['connect-ui']);
+				if (result.code !== 0) {
+					feedback.textContent = result.code === 2
+						? _('El módem no tiene un APN disponible. Escribe el APN de tu operador y pulsa Conectar.')
+						: (result.stdout || result.stderr || _('No se pudo iniciar la conexión.'));
+					return;
+				}
+				ui.hideModal();
+				this.refreshSimTelemetry?.();
+				ui.addNotification(null, E('p', _('Conexión solicitada. El resumen mostrará el estado de la interfaz móvil.')));
+			} catch (error) {
+				feedback.textContent = _('No se recibió el resultado. Cierra el diálogo y revisa el estado de la conexión.');
+			} finally {
+				connect.disabled = cancel.disabled = false;
+			}
+		} }, _('Conectar'));
+		const cancel = E('button', { 'class': 'btn', click: ui.hideModal }, _('Cerrar'));
+		ui.showModal(_('Conectar SIM'), [
+			E('p', {}, E('label', {}, [_('APN'), ' ', apn])),
+			E('p', {}, _('Deja el campo vacío para usar el perfil disponible. Si indicas un APN, se guardará al iniciar la conexión.')),
+			feedback, E('div', { 'class': 'right' }, [cancel, ' ', connect])
+		]);
+	},
 	renderTelemetry: function() {
 		const fields = [
 			['sim', _('Estado de la SIM')],
 			['pin_lock', _('Solicitud de PIN')],
 			['retries', _('Intentos restantes (si el módem los informa)')],
 			['network', _('Tecnología y red')],
+			['apn', _('APN configurado')],
 			['connection', _('Conexión móvil')]
 		];
 		const values = {};
@@ -133,49 +172,80 @@ return view.extend({
 		const actions = E('div', { 'class': 'cbi-page-actions' });
 		const updated = E('p', { role: 'status' }, _('Consultando el módem…'));
 		let lastUpdate = '';
-		const refresh = async () => {
-			if (!updated.isConnected || updated.closest('#p2modem-stats')?.style.display === 'none' ||
+		let simState = '';
+		let details = {};
+		let detailsAt = 0;
+		let refreshing = false;
+		let savedApn = '';
+		const connect = E('button', {
+			'class': 'btn cbi-button-positive', click: () => this.showConnectDialog(savedApn)
+		}, _('Conectar SIM'));
+		const refresh = async (force = false) => {
+			if (refreshing || !updated.isConnected || updated.closest('#p2modem-stats')?.style.display === 'none' ||
 			    document.body.classList.contains('modal-overlay-active'))
 				return;
+			refreshing = true;
 			try {
-				const data = await readTelemetry();
+				const data = await readTelemetry('');
 				if (data.busy) {
 					updated.textContent = lastUpdate + ' · ' + _('Módem ocupado');
 					return;
 				}
 				if (!data.sim)
 					throw new Error();
-				const states = { READY: _('Lista'), 'SIM PIN': _('Requiere PIN'), 'SIM PUK': _('Requiere PUK'), unavailable: _('Sin respuesta'), absent: _('Sin SIM') };
-				const retries = Array.from((data.retries || '').matchAll(/"(SIM PIN|SIM PUK)"\s*,\s*(\d+)/g),
-					(match) => match[1] + ': ' + match[2]).join(' · ');
-				const format = {
-					retries,
-					sim: states[data.sim] || data.sim,
-					pin_lock: { '0': _('Desactivada'), '1': _('Activada') }[data.pin_lock],
-					connection: { true: _('Conectada'), false: _('Desconectada') }[data.connection]
-				};
-				fields.forEach(([key]) => {
-					values[key].textContent = (key in format ? format[key] : data[key]) || '—';
-				});
-				const available = {
-					'SIM PIN': ['unlock'], 'SIM PUK': ['unblock'],
-					READY: ['change'].concat(data.pin_lock === '1' ? ['disable'] : data.pin_lock === '0' ? ['enable'] : [])
-				}[data.sim] || [];
-				const key = available.join(',');
-				if (actions.dataset.available !== key) {
-					actions.dataset.available = key;
-					actions.replaceChildren(...available.map(action => E('button', {
-						'class': 'btn cbi-button', click: () => this.showSimDialog(action)
-					}, simActions[action])));
+				if (data.sim !== simState || force) {
+					simState = data.sim;
+					details = {};
+					detailsAt = 0;
 				}
-				lastUpdate = _('Última lectura a las %s').format(new Date().toLocaleTimeString());
-				updated.textContent = lastUpdate;
+				savedApn = data.apn || '';
+				const states = { READY: _('Lista'), 'SIM PIN': _('Requiere PIN'), 'SIM PUK': _('Requiere PUK'), unavailable: _('Sin respuesta'), absent: _('Sin SIM') };
+				const render = () => {
+					const retries = Array.from((details.retries || '').matchAll(/"(SIM PIN|SIM PUK)"\s*,\s*(\d+)/g),
+						(match) => match[1] + ': ' + match[2]).join(' · ');
+					const format = {
+						retries,
+						sim: states[data.sim] || data.sim,
+						pin_lock: { '0': _('Desactivada'), '1': _('Activada') }[details.pin_lock],
+						apn: savedApn || _('Automático'),
+						network: details.network,
+						connection: { true: _('Conectada'), false: _('Desconectada') }[data.connection]
+					};
+					fields.forEach(([key]) => {
+						values[key].textContent = (key in format ? format[key] : data[key]) || '—';
+					});
+					const available = {
+						'SIM PIN': ['unlock'], 'SIM PUK': ['unblock'],
+						READY: ['change'].concat(details.pin_lock === '1' ? ['disable'] : details.pin_lock === '0' ? ['enable'] : [])
+					}[data.sim] || [];
+					const key = available.join(',');
+					if (actions.dataset.available !== key) {
+						actions.dataset.available = key;
+						actions.replaceChildren(...(data.sim === 'READY' ? [connect] : []), ...available.map(action => E('button', {
+							'class': 'btn cbi-button', click: () => this.showSimDialog(action)
+						}, simActions[action])));
+					}
+					lastUpdate = _('Última lectura a las %s').format(new Date().toLocaleTimeString());
+					updated.textContent = lastUpdate;
+				};
+				render();
+				if (['READY', 'SIM PIN', 'SIM PUK'].includes(simState) && Date.now() - detailsAt > 45000 &&
+				    !document.body.classList.contains('modal-overlay-active')) {
+					const extra = await readTelemetry(simState);
+					if (extra && !extra.busy) {
+						details = extra;
+						detailsAt = Date.now();
+						render();
+					}
+				}
 			} catch (error) {
 				updated.textContent = (lastUpdate ? lastUpdate + ' · ' : '') + _('Lectura no disponible');
+			} finally {
+				refreshing = false;
 			}
 		};
-		this.refreshSimTelemetry = refresh;
-		poll.add(refresh, 20);
+		this.refreshSimTelemetry = () => refresh(true);
+		poll.add(refresh, 8);
 		return E('section', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Conexión móvil y SIM')), updated,
 			E('div', { 'class': 'table' }, rows), actions
