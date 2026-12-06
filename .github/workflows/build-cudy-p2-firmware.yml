@@ -2,6 +2,11 @@ name: Build Cudy P2 firmware
 
 on:
   workflow_dispatch:
+    inputs:
+      extra_packages:
+        description: Extra packages to build for this repository (space separated)
+        type: string
+        required: false
   push:
     branches:
       - main
@@ -9,6 +14,7 @@ on:
     paths:
       - '.github/workflows/build-cudy-p2-firmware.yml'
       - 'configs/cudy-p2-defconfig'
+      - 'include/feeds.mk'
       - 'scripts/cudy-p2-prepare-vendor-driver.sh'
       - 'scripts/cudy-p2-verify-build.sh'
       - 'package/base-files/files/etc/uci-defaults/99-cudy-p2-defaults'
@@ -21,6 +27,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BUILD_TAG: cudy-p2-build-${{ github.run_id }}-${{ github.run_attempt }}
+
 concurrency:
   group: cudy-p2-${{ github.ref }}
   cancel-in-progress: true
@@ -28,6 +37,8 @@ concurrency:
 jobs:
   build-cudy-p2:
     runs-on: ubuntu-24.04
+    env:
+      CUDY_P2_APK_REPOSITORY: https://github.com/${{ github.repository }}/releases/download/cudy-p2-build-${{ github.run_id }}-${{ github.run_attempt }}/packages.adb
 
     steps:
       - name: Checkout
@@ -69,9 +80,24 @@ jobs:
           sh ./scripts/cudy-p2-verify-build.sh
 
       - name: Prepare selected target
+        env:
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
         run: |
           cp configs/cudy-p2-defconfig .config
+          read -r -a extra_packages <<< "$EXTRA_PACKAGES"
+          for package in "${extra_packages[@]}"; do
+            [[ "$package" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$ ]]
+            if ! grep -Fxq -e "CONFIG_PACKAGE_${package}=m" -e "CONFIG_PACKAGE_${package}=y" .config; then
+              printf 'CONFIG_PACKAGE_%s=m\n' "$package" >> .config
+            fi
+          done
           make defconfig
+          grep -Fx 'CONFIG_USE_APK=y' .config
+          grep -Fx 'CONFIG_SIGNED_PACKAGES=y' .config
+          grep -Fx 'CONFIG_PACKAGE_kmod-tun=y' .config
+          for package in tailscale luci-app-tailscale-community "${extra_packages[@]}"; do
+            grep -Fx -e "CONFIG_PACKAGE_${package}=m" -e "CONFIG_PACKAGE_${package}=y" .config
+          done
           echo 'Selected P2 configuration:'
           grep -E '^(CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_p2-v1|CONFIG_PACKAGE_kmod-sprd-pcie|CONFIG_PACKAGE_luci-app-p2modem)=' .config || true
           grep -qx 'CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_p2-v1=y' .config
@@ -92,6 +118,7 @@ jobs:
           test -n "$sysupgrade"
           test -n "$initramfs"
           grep -q 'kmod-sprd-pcie' "$target_dir"/*cudy_p2-v1.manifest
+          grep -q '^kmod-tun - ' "$target_dir"/*cudy_p2-v1.manifest
           grep -q '^luci-app-p2modem - 8$' "$target_dir"/*cudy_p2-v1.manifest
 
           # APK v3 stores the package payload separately from its metadata.
@@ -110,6 +137,36 @@ jobs:
           cp build.log artifacts/firmware/build.log
           (cd artifacts/firmware && sha256sum * > SHA256SUMS)
 
+      - name: Verify the embedded repository and collect signed APKs
+        run: |
+          set -o pipefail
+          rootfs=(build_dir/target-*/root-mediatek)
+          test "${#rootfs[@]}" -eq 1
+          grep -Fx "$CUDY_P2_APK_REPOSITORY" "${rootfs[0]}/etc/apk/repositories.d/distfeeds.list"
+          test "$(grep -c '^https://' "${rootfs[0]}/etc/apk/repositories.d/distfeeds.list")" -eq 1
+          cmp public-key.pem "${rootfs[0]}/etc/apk/keys/public-key.pem"
+          repo_dir="$PWD/staging_dir/packages/mediatek"
+          test -s "$repo_dir/packages.adb"
+          test_root="$(mktemp -d)"
+          mkdir -p "$test_root/etc/apk/keys"
+          cp "${rootfs[0]}/etc/apk/keys/public-key.pem" "$test_root/etc/apk/keys/"
+          staging_dir/host/bin/apk --root "$test_root" --arch aarch64_cortex-a53 \
+            --repositories-file /dev/null --repository "file://$repo_dir/packages.adb" \
+            --simulate add --initdb tailscale luci-app-tailscale-community kmod-tun
+
+          mkdir -p artifacts/packages
+          cp -L "$repo_dir/packages.adb" "$repo_dir/"*.apk artifacts/packages/
+          (cd artifacts/packages && sha256sum -- packages.adb *.apk > APK-SHA256SUMS)
+          # Release assets are flat and GitHub allows at most 1,000 per release.
+          test "$(find artifacts/firmware artifacts/packages -type f | wc -l)" -le 1000
+
+      - name: Upload signed package repository
+        uses: actions/upload-artifact@v5
+        with:
+          name: cudy-p2-packages
+          path: artifacts/packages
+          if-no-files-found: error
+
       - name: Upload firmware
         uses: actions/upload-artifact@v5
         with:
@@ -126,3 +183,47 @@ jobs:
             build.log
             logs
           if-no-files-found: ignore
+
+
+  publish-package-repository:
+    needs: build-cudy-p2
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the verified firmware
+        uses: actions/download-artifact@v5
+        with:
+          name: cudy-p2-firmware
+          path: firmware
+
+      - name: Download the signed APK repository
+        uses: actions/download-artifact@v5
+        with:
+          name: cudy-p2-packages
+          path: packages
+
+      - name: Publish the firmware and repository together
+        run: |
+          set -o pipefail
+          (cd firmware && sha256sum --check SHA256SUMS)
+          (cd packages && sha256sum --check APK-SHA256SUMS)
+          cat > notes.md <<'NOTES'
+          Firmware de prueba para Cudy P2 v1 (R91), con módem SPRD PCIe, LuCI y gestión de SIM.
+
+          El firmware trae kmod-tun. Puedes instalar tailscale y luci-app-tailscale-community
+          desde LuCI o APK. La imagen usa el índice firmado packages.adb de esta misma
+          release para que el kernel y sus módulos coincidan. Los APK adicionales son
+          los seleccionados al compilar. La validación en el router está pendiente.
+          NOTES
+          gh release create "$BUILD_TAG" --target "$GITHUB_SHA" --draft --prerelease \
+            --title "Cudy P2 v1 · build $GITHUB_RUN_NUMBER" --notes-file notes.md
+          gh release upload "$BUILD_TAG" firmware/* packages/*
+          gh release edit "$BUILD_TAG" --draft=false
+          public_url="https://github.com/$GH_REPO/releases/download/$BUILD_TAG"
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+            "$public_url/packages.adb" --output /tmp/cudy-published-packages.adb
+          cmp packages/packages.adb /tmp/cudy-published-packages.adb

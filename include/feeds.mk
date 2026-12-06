@@ -46,6 +46,11 @@ define FeedSourcesAppendOPKG
 endef
 
 # 1: destination file
+ifneq ($(CUDY_P2_APK_REPOSITORY),)
+define FeedSourcesAppendAPK
+printf '%s\n' '# Package repository for this Cudy P2 firmware build.' '$(CUDY_P2_APK_REPOSITORY)' >> $(1)
+endef
+else
 define FeedSourcesAppendAPK
 ( \
   echo '# This file is auto-generated and build-specific, any changes will be intentionally lost in sysupgrade.'; \
@@ -60,6 +65,8 @@ define FeedSourcesAppendAPK
 			echo '$(if $(filter m,$(CONFIG_FEED_$(feed))),# )%U/packages/%A/$(feed)/packages.adb';)))) \
 ) >> $(1)
 endef
+
+endif
 
 # 1: package name
 define GetABISuffix
