@@ -8,11 +8,8 @@ on:
     paths:
       - '.github/workflows/build-cudy-p2-firmware.yml'
       - 'configs/cudy-p2-defconfig'
-      - 'scripts/cudy-p2-prepare-vendor-driver.sh'
       - 'package/base-files/files/etc/uci-defaults/99-cudy-p2-defaults'
       - 'package/network/services/luci-app-p2modem/**'
-      - 'target/linux/mediatek/dts/mt7981b-cudy-p2-v1.dts'
-      - 'target/linux/mediatek/image/filogic.mk'
 
 permissions:
   contents: read
@@ -29,6 +26,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Checkout the verified OpenWrt snapshot source
+        uses: actions/checkout@v5
+        with:
+          repository: openwrt/openwrt
+          ref: ea42d87528432eabb9bb6aa28634a8de3a748a97
+          path: snapshot
+
       - name: Prepare build host
         run: |
           sudo apt-get update
@@ -44,44 +48,35 @@ jobs:
             qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs \
             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
-      - name: Add sprdpcie feed
+      - name: Add Cudy P2 package and settings
         run: |
-          if ! grep -q '^src-git sprdpcie ' feeds.conf.default; then
-            echo 'src-git sprdpcie https://github.com/zekica/openwrt-sprd-pcie' >> feeds.conf.default
-          fi
+          cp -a package/network/services/luci-app-p2modem snapshot/package/network/services/
+          cp package/base-files/files/etc/uci-defaults/99-cudy-p2-defaults snapshot/package/base-files/files/etc/uci-defaults/
+          cp configs/cudy-p2-defconfig snapshot/.config
+          printf '%s\n' 'src-git sprdpcie https://github.com/zekica/openwrt-sprd-pcie^baf67713fa782a3adff2afe7b75493114b8760cc' >> snapshot/feeds.conf.default
 
-      - name: Apply upstream PCIe compatibility patch
-        run: |
-          curl -L https://github.com/openwrt/openwrt/commit/6f7a1d3ee8a8ccc632a6939c79262ef15419f37f.patch -o /tmp/cudy-p2-openwrt.patch
-          patch -N -p1 < /tmp/cudy-p2-openwrt.patch || true
-
-      - name: Update and install feeds
+      - name: Prepare firmware configuration
+        working-directory: snapshot
         run: |
           ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Patch vendor driver log spam
-        run: |
-          chmod +x ./scripts/cudy-p2-prepare-vendor-driver.sh
-          chmod +x ./package/network/services/luci-app-p2modem/root/etc/init.d/p2modem
-          chmod +x ./package/network/services/luci-app-p2modem/root/usr/bin/p2modemctl
-          ./scripts/cudy-p2-prepare-vendor-driver.sh
-
-      - name: Prepare defconfig
-        run: |
-          cp configs/cudy-p2-defconfig .config
+          ./scripts/feeds install luci luci-ssl luci-lib-base luci-mod-network kmod-sprd-pcie
           make defconfig
+          for setting in CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_p2-v1 CONFIG_PACKAGE_kmod-sprd-pcie CONFIG_PACKAGE_luci-ssl CONFIG_PACKAGE_luci-app-p2modem; do
+            grep -Fx "$setting=y" .config
+          done
 
       - name: Build firmware
+        working-directory: snapshot
         run: |
+          set -o pipefail
           make download -j"$(nproc)"
           make -j"$(nproc)" V=s 2>&1 | tee build.log
 
       - name: Collect artifacts
         run: |
           mkdir -p artifacts/firmware
-          cp -a bin/targets/mediatek/filogic/. artifacts/firmware/
-          cp .config artifacts/firmware/cudy-p2-used.config
+          cp -a snapshot/bin/targets/mediatek/filogic/. artifacts/firmware/
+          cp snapshot/.config artifacts/firmware/cudy-p2-used.config
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v5
@@ -96,6 +91,6 @@ jobs:
         with:
           name: cudy-p2-build-logs
           path: |
-            logs
-            build.log
+            snapshot/logs
+            snapshot/build.log
           if-no-files-found: ignore

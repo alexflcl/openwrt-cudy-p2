@@ -1,17 +1,18 @@
 {
   "luci-app-p2modem": {
-    "description": "ACL for P2 Modem LuCI view",
+    "description": "Gestionar el módem del Cudy P2",
     "read": {
-      "uci": [ "p2modem", "network", "system" ],
-      "file": {
-        "/usr/bin/p2modemctl status": [ "exec" ]
-      }
+      "uci": [ "p2modem" ],
+      "ubus": { "p2modem": [ "telemetry" ] },
+      "file": { "/usr/bin/p2modemctl status": [ "exec" ] }
     },
     "write": {
-      "uci": [ "p2modem", "network", "system" ],
+      "uci": [ "p2modem" ],
+      "ubus": { "p2modem": [ "sim" ] },
       "file": {
-        "/usr/bin/p2modemctl *": [ "exec" ],
-        "/bin/sh -c *": [ "exec" ]
+        "/usr/bin/p2modemctl connect": [ "exec" ],
+        "/usr/bin/p2modemctl disconnect": [ "exec" ],
+        "/usr/bin/p2modemctl apply-settings": [ "exec" ]
       }
     }
   }

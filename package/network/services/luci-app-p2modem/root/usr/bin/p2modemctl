@@ -26,32 +26,35 @@ log() {
 
 run_locked() {
     exec 9>"$LOCK_FILE"
-    flock -x 9
+    flock -x 9 || return 1
     "$@"
 }
 
-capture_at() {
-    local cmd="$1"
-    local wait_s="${2:-2}"
-    local tmp="/tmp/p2modem-at.$$"
-    rm -f "$tmp"
-    stty -F "$AT_PORT" raw speed 115200 -echo -echoe -echok -echoctl -echoke 2>/dev/null || true
-    cat "$AT_PORT" > "$tmp" &
-    local cpid=$!
-    sleep 1
-    printf '%s\r' "$cmd" > "$AT_PORT"
-    sleep "$wait_s"
-    kill "$cpid" >/dev/null 2>&1 || true
-    wait "$cpid" 2>/dev/null || true
-    tr -d '\000' < "$tmp"
-    rm -f "$tmp"
-}
+capture_at() (
+    local cmd="$1" wait_s="${2:-2}" line deadline
+    [ -c "$AT_PORT" ] || return 1
+    stty -F "$AT_PORT" raw 115200 -echo >/dev/null 2>&1 || true
+    exec 8<>"$AT_PORT"
+    printf '%s\r' "$cmd" >&8 || return 1
+    deadline=$(( $(date +%s) + wait_s + 1 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        IFS= read -r -t 1 line <&8 || continue
+        line="${line%$(printf '\r')}"
+        case "$line" in
+            OK) printf '%s\n' "$line"; return 0 ;;
+            ERROR|'+CME ERROR:'*|'+CMS ERROR:'*) printf '%s\n' "$line"; return 1 ;;
+            ''|"$cmd") ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done
+    return 1
+)
 
 at_ok() {
     local out
-    out="$(capture_at "$1" "${2:-2}")"
+    out="$(capture_at "$1" "${2:-2}")" || return 1
     printf '%s\n' "$out"
-    printf '%s\n' "$out" | grep -q 'OK'
+    printf '%s\n' "$out" | grep -qx 'OK'
 }
 
 ensure_links() {
@@ -64,10 +67,7 @@ find_lan_device_section() {
     local section
 
     lan_device="$(uci -q get network.lan.device 2>/dev/null || true)"
-    if [ -z "$lan_device" ]; then
-        echo "@device[0]"
-        return 0
-    fi
+    [ -n "$lan_device" ] || return 1
 
     for section in $(uci -q show network | sed -n 's/^network\.\([^.=]*\)=device$/\1/p'); do
         if [ "$(uci -q get "network.$section.name" 2>/dev/null || true)" = "$lan_device" ]; then
@@ -76,18 +76,23 @@ find_lan_device_section() {
         fi
     done
 
-    echo "@device[0]"
+    return 1
 }
 
-set_lan_ports() {
-    local section="$1"
-    shift
-
-    uci -q delete "network.$section.ports"
-    while [ "$#" -gt 0 ]; do
-        uci add_list "network.$section.ports=$1"
-        shift
-    done
+set_wan_bridge() {
+    local section="$1" mode="$2"
+    local ports
+    ports="$(uci -q get "network.$section.ports" || true)"
+    case " $ports " in
+        *' wan '*)
+            if [ "$mode" != wan-as-lan ]; then
+                uci del_list "network.$section.ports=wan"
+            fi ;;
+        *)
+            if [ "$mode" = wan-as-lan ]; then
+                uci add_list "network.$section.ports=wan"
+            fi ;;
+    esac
 }
 
 ensure_wwan_network() {
@@ -147,7 +152,7 @@ apply_rat_pref() {
             log "Preferencia radio aplicada: 4G"
             ;;
         5g|nr)
-            at_ok 'AT+QCFG="nwscanmode",3,1' 3 >/tmp/p2modem.last 2>&1 || true
+            at_ok 'AT+QCFG="nwscanmode",0,1' 3 >/tmp/p2modem.last 2>&1 || true
             at_ok 'AT+QCFG="nr5g_disable_mode",0' 3 >/tmp/p2modem.last 2>&1 || true
             log "Preferencia radio aplicada: 5G"
             ;;
@@ -179,9 +184,9 @@ connect_impl() {
 
     if [ -c "$AT_PORT" ]; then
         local out
-        out="$(capture_at 'AT' 2)"
-        if printf '%s\n' "$out" | grep -q 'OK'; then
-            out="$(capture_at 'AT+CPIN?' 2)"
+        out="$(capture_at 'AT' 2)" || true
+        if printf '%s\n' "$out" | grep -qx 'OK'; then
+            out="$(capture_at 'AT+CPIN?' 2)" || true
             if printf '%s\n' "$out" | grep -q '+CPIN: READY'; then
                 at_ok "AT+CGDCONT=1,\"$PDP_TYPE\",\"$APN\"" 2 >/tmp/p2modem.last 2>&1 || true
                 at_ok "AT+QICSGP=1,1,\"$APN\",\"\",\"\",0" 3 >/tmp/p2modem.last 2>&1 || true
@@ -222,7 +227,11 @@ apply_mode_impl() {
     [ -n "$mode" ] || { echo "Falta modo"; exit 1; }
 
     load_cfg
-    lan_section="$(find_lan_device_section)"
+    case "$mode" in
+        sim-primary|wan-primary|wan-as-lan)
+            lan_section="$(find_lan_device_section)" ||
+                { log "No se encontró el puente de LAN"; return 1; } ;;
+    esac
     ensure_wwan_network
     ensure_wwan_firewall
 
@@ -230,36 +239,36 @@ apply_mode_impl() {
         sim-primary)
             uci set p2modem.main.metric='10'
             uci set p2modem.main.wan_mode='sim-primary'
-            set_lan_ports "$lan_section" 'lan'
+            set_wan_bridge "$lan_section" "$mode"
             uci set network.wan.metric='30'
             uci set network.wan6.metric='30'
             uci set network.wan.auto='1'
             uci set network.wan6.auto='1'
-            uci set network.wwan.metric='10'
-            uci set network.wwan.auto='1'
-            uci set network.wwan.defaultroute='1'
+            uci set network."$WWAN_IFACE".metric='10'
+            uci set network."$WWAN_IFACE".auto='1'
+            uci set network."$WWAN_IFACE".defaultroute='1'
             ;;
         wan-primary)
             uci set p2modem.main.metric='20'
             uci set p2modem.main.wan_mode='wan-primary'
-            set_lan_ports "$lan_section" 'lan'
+            set_wan_bridge "$lan_section" "$mode"
             uci set network.wan.metric='10'
             uci set network.wan6.metric='10'
             uci set network.wan.auto='1'
             uci set network.wan6.auto='1'
-            uci set network.wwan.metric='20'
-            uci set network.wwan.auto='1'
-            uci set network.wwan.defaultroute='1'
+            uci set network."$WWAN_IFACE".metric='20'
+            uci set network."$WWAN_IFACE".auto='1'
+            uci set network."$WWAN_IFACE".defaultroute='1'
             ;;
         wan-as-lan)
             uci set p2modem.main.metric='10'
             uci set p2modem.main.wan_mode='wan-as-lan'
-            set_lan_ports "$lan_section" 'lan' 'wan'
+            set_wan_bridge "$lan_section" "$mode"
             uci set network.wan.auto='0'
             uci set network.wan6.auto='0'
-            uci set network.wwan.metric='10'
-            uci set network.wwan.auto='1'
-            uci set network.wwan.defaultroute='1'
+            uci set network."$WWAN_IFACE".metric='10'
+            uci set network."$WWAN_IFACE".auto='1'
+            uci set network."$WWAN_IFACE".defaultroute='1'
             ;;
         4g|lte)
             uci set p2modem.main.rat_pref='4g'
@@ -299,6 +308,7 @@ apply_mode_impl() {
             else
                 recycle_iface wan
             fi
+            if [ -c "$AT_PORT" ]; then apply_rat_pref; fi
             recycle_iface "$WWAN_IFACE"
             sleep 6
             ;;
@@ -308,7 +318,7 @@ apply_mode_impl() {
         connect_impl || true
     fi
 
-    log "Modo WAN aplicado: $mode"
+    log "Modo aplicado: $mode"
 }
 
 status_impl() {
@@ -353,7 +363,106 @@ probe_impl() {
     done
 }
 
+valid_digits() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -ge "$2" ] && [ "${#1}" -le "$3" ]
+}
+
+at_value() {
+    capture_at "$1" | sed -n "s/^$2 *//p"
+}
+
+rpc_result() {
+    json_init
+    json_add_string result "$1"
+    json_dump
+}
+
+sim_impl() {
+    . /usr/share/libubox/jshn.sh
+    local action request pin new_pin state command
+    request="$(cat)"
+    action="$(printf '%s' "$request" | jsonfilter -e '@.action')"
+    pin="$(printf '%s' "$request" | jsonfilter -e '@.pin')"
+    new_pin="$(printf '%s' "$request" | jsonfilter -e '@.new_pin')"
+    unset request
+
+    load_cfg
+    state="$(at_value 'AT+CPIN?' '+CPIN:')"
+    case "$action:$state" in
+        'unlock:SIM PIN')
+            valid_digits "$pin" 4 8 || { rpc_result invalid; return; }
+            command="AT+CPIN=\"$pin\"" ;;
+        'unblock:SIM PUK')
+            valid_digits "$pin" 8 8 && valid_digits "$new_pin" 4 8 ||
+                { rpc_result invalid; return; }
+            command="AT+CPIN=\"$pin\",\"$new_pin\"" ;;
+        'change:READY')
+            valid_digits "$pin" 4 8 && valid_digits "$new_pin" 4 8 ||
+                { rpc_result invalid; return; }
+            command="AT+CPWD=\"SC\",\"$pin\",\"$new_pin\"" ;;
+        'enable:READY'|'disable:READY')
+            valid_digits "$pin" 4 8 || { rpc_result invalid; return; }
+            local mode=0
+            [ "$action" != enable ] || mode=1
+            command="AT+CLCK=\"SC\",$mode,\"$pin\"" ;;
+        *) rpc_result state; return ;;
+    esac
+
+    # A timeout can occur after the modem has consumed an attempt.
+    if capture_at "$command" 8 >/dev/null; then
+        rpc_result ok
+    else
+        rpc_result unconfirmed
+    fi
+}
+
+telemetry_impl() {
+    . /usr/share/libubox/jshn.sh
+    local state response dbm strength signal
+    load_cfg
+    response="$(capture_at 'AT+CPIN?')" || true
+    state="$(printf '%s\n' "$response" | sed -n 's/^+CPIN: *//p')"
+    case "$response" in *'+CME ERROR: 10'|*'+CME ERROR: SIM not inserted') state=absent ;; esac
+    json_init
+    json_add_string sim "${state:-unavailable}"
+    json_add_string route "$(ip route get 1.1.1.1 2>/dev/null | sed -n '1p')"
+    json_add_string connection "$(ifstatus "$WWAN_IFACE" 2>/dev/null | jsonfilter -e '@.up' || true)"
+    for signal in rx tx; do
+        if read -r response 2>/dev/null <"/sys/class/net/$DATA_IF/statistics/${signal}_bytes"; then
+            json_add_string "${signal}_bytes" "$response"
+        fi
+    done
+
+    case "$state" in
+        READY|'SIM PIN'|'SIM PUK')
+            json_add_string retries "$(at_value 'AT+CPINR' '+CPINR:')" ;;
+    esac
+    if [ "$state" = READY ]; then
+        json_add_string pin_lock "$(at_value 'AT+CLCK="SC",2' '+CLCK:')"
+        json_add_string registration "$(at_value 'AT+CEREG?' '+CEREG:')"
+        json_add_string operator "$(at_value 'AT+COPS?' '+COPS:')"
+        strength="$(at_value 'AT+CSQ' '+CSQ:')"
+        strength="${strength%%,*}"
+        if valid_digits "$strength" 1 2 && [ "$strength" -le 31 ]; then
+            dbm=$(( -113 + strength * 2 ))
+            json_add_int rssi "$dbm"
+        fi
+        json_add_string cell "$(at_value 'AT+QENG="servingcell"' '+QENG:')"
+    fi
+    json_dump
+}
+
 case "${1:-status}" in
+    telemetry)
+        exec 9>"$LOCK_FILE"
+        if flock -xn 9; then telemetry_impl; else printf '%s\n' '{"busy":true}'; fi ;;
+    sim)
+        exec 9>"$LOCK_FILE"
+        if flock -xn 9; then sim_impl; else printf '%s\n' '{"result":"busy"}'; fi ;;
+    apply-settings)
+        load_cfg
+        run_locked apply_mode_impl "$WAN_MODE" ;;
     connect) run_locked connect_impl ;;
     disconnect) run_locked disconnect_impl ;;
     status) run_locked status_impl ;;
